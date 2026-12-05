@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 #include <queue>
 
 #include "boolean2.h"
@@ -44,6 +45,56 @@ Polygons Concatenate(const std::vector<const Polygons*>& parts) {
   for (const Polygons* part : parts)
     all.insert(all.end(), part->begin(), part->end());
   return all;
+}
+
+// One Boolean2D call finds every crossing among its operands. When most of n
+// operands overlap one another, that takes time quadratic in n, although few
+// of those crossings lie on the union's boundary. A group's union has no
+// crossings inside it, so after BatchBoolean unions the operands kUnionGroup
+// at a time, the later Boolean2D calls take only the groups' boundaries as
+// input. BatchBoolean does this when the operands' bounding boxes overlap in
+// more than kDensePairsPerOperand pairs per operand.
+constexpr size_t kUnionGroup = 8;
+constexpr size_t kDensePairsPerOperand = 16;
+
+// Returns whether more than kDensePairsPerOperand * boxes.size() pairs of
+// boxes overlap. Stops counting at that limit.
+bool ManyBoxesOverlap(const std::vector<Rect>& boxes) {
+  std::vector<size_t> order(boxes.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return boxes[a].min.x < boxes[b].min.x;
+  });
+  const size_t limit = kDensePairsPerOperand * boxes.size();
+  size_t pairs = 0;
+  for (size_t i = 0; i < order.size(); ++i) {
+    const Rect& a = boxes[order[i]];
+    for (size_t j = i + 1; j < order.size() && boxes[order[j]].min.x <= a.max.x;
+         ++j) {
+      if (a.DoesOverlap(boxes[order[j]]) && ++pairs > limit) return true;
+    }
+  }
+  return false;
+}
+
+// Unions the parts kUnionGroup at a time, in the order given, then unions
+// those results the same way until one remains.
+Polygons UnionInGroups(std::vector<const Polygons*> parts) {
+  std::vector<Polygons> unions;
+  while (true) {
+    std::vector<Polygons> next;
+    for (size_t i = 0; i < parts.size(); i += kUnionGroup) {
+      const size_t end = std::min(parts.size(), i + kUnionGroup);
+      const std::vector<const Polygons*> group(parts.begin() + i,
+                                               parts.begin() + end);
+      next.push_back(Boolean2D(Concatenate(group), {}, OpType::Add));
+    }
+    unions.swap(next);
+    if (unions.size() <= 1) break;
+    parts.clear();
+    for (const Polygons& u : unions) parts.push_back(&u);
+  }
+  return unions.empty() ? Polygons() : std::move(unions[0]);
 }
 
 bool AllFinite(const mat2x3& m) {
@@ -463,6 +514,12 @@ CrossSection CrossSection::Boolean(const CrossSection& second,
 /**
  * Perform the given boolean operation on a list of CrossSections. In case of
  * Subtract, all CrossSections in the tail are differenced from the head.
+ *
+ * When most of the CrossSections to union (for Subtract, those in the tail)
+ * overlap many others, this unions them 8 at a time before the final
+ * operation. That avoids time quadratic in their number, but the result can
+ * then differ from a single pass by about epsilon: vertices can move by about
+ * epsilon, and features about epsilon wide can disappear.
  */
 CrossSection CrossSection::BatchBoolean(
     const std::vector<CrossSection>& crossSections, OpType op) {
@@ -482,14 +539,22 @@ CrossSection CrossSection::BatchBoolean(
   // other operands from the first.
   const size_t first = op == OpType::Add ? 0 : 1;
   std::vector<const Polygons*> clips;
-  for (size_t i = first; i < crossSections.size(); ++i)
+  std::vector<Rect> boxes;
+  for (size_t i = first; i < crossSections.size(); ++i) {
+    if (crossSections[i].IsEmpty()) continue;
     clips.push_back(&crossSections[i].GetPaths()->paths_);
-  if (op == OpType::Add)
+    boxes.push_back(crossSections[i].Bounds());
+  }
+  const bool dense = clips.size() > kUnionGroup && ManyBoxesOverlap(boxes);
+  if (op == OpType::Add) {
     return CrossSection(
-        shared_paths(Boolean2D(Concatenate(clips), {}, OpType::Add)));
+        shared_paths(dense ? UnionInGroups(clips)
+                           : Boolean2D(Concatenate(clips), {}, OpType::Add)));
+  }
   const auto& subject = crossSections[0].GetPaths()->paths_;
-  return CrossSection(
-      shared_paths(Boolean2D(subject, Concatenate(clips), OpType::Subtract)));
+  return CrossSection(shared_paths(
+      Boolean2D(subject, dense ? UnionInGroups(clips) : Concatenate(clips),
+                OpType::Subtract)));
 }
 
 /**
