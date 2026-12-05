@@ -39,6 +39,13 @@ struct PathImpl {
 
 namespace {
 
+Polygons Concatenate(const std::vector<const Polygons*>& parts) {
+  Polygons all;
+  for (const Polygons* part : parts)
+    all.insert(all.end(), part->begin(), part->end());
+  return all;
+}
+
 bool AllFinite(const mat2x3& m) {
   for (const int c : {0, 1, 2}) {
     if (!la::all(la::isfinite(m[c]))) return false;
@@ -471,13 +478,18 @@ CrossSection CrossSection::BatchBoolean(
     return CrossSection(shared_paths(std::move(result)));
   }
 
-  Polygons clips;
-  for (size_t i = 1; i < crossSections.size(); ++i) {
-    const auto& paths = crossSections[i].GetPaths()->paths_;
-    clips.insert(clips.end(), paths.begin(), paths.end());
-  }
+  // A union combines every operand. A difference subtracts the union of the
+  // other operands from the first.
+  const size_t first = op == OpType::Add ? 0 : 1;
+  std::vector<const Polygons*> clips;
+  for (size_t i = first; i < crossSections.size(); ++i)
+    clips.push_back(&crossSections[i].GetPaths()->paths_);
+  if (op == OpType::Add)
+    return CrossSection(
+        shared_paths(Boolean2D(Concatenate(clips), {}, OpType::Add)));
   const auto& subject = crossSections[0].GetPaths()->paths_;
-  return CrossSection(shared_paths(Boolean2D(subject, clips, op)));
+  return CrossSection(
+      shared_paths(Boolean2D(subject, Concatenate(clips), OpType::Subtract)));
 }
 
 /**
