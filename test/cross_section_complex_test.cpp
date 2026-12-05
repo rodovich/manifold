@@ -2052,3 +2052,220 @@ TEST(CrossSectionComplex, DifferenceManyContoursFewCrossings) {
     }
   }
 }
+
+namespace {
+
+constexpr double kStarOuter = 5;
+constexpr double kStarInner = 2.5;
+// Each star moves by at most 0.1 in x and y.
+constexpr double kStarShift = 0.1;
+
+// n copies of a 12-point star, each turned by up to 2 degrees and moved by up
+// to kStarShift, so that every pair overlaps and most pairs of edges cross, as
+// in a drawing with many copies of one shape on top of each other.
+std::vector<CrossSection> StackedStars(int n) {
+  SimplePolygon star;
+  for (int i = 0; i < 24; ++i) {
+    const double r = i % 2 == 0 ? kStarOuter : kStarInner;
+    star.push_back({r * cosd(15 * i), r * sind(15 * i)});
+  }
+  const CrossSection base(star);
+  std::vector<CrossSection> stars;
+  for (int i = 0; i < n; ++i) {
+    stars.push_back(base.Rotate(2 * std::sin(1.3 * i))
+                        .Translate({kStarShift * std::sin(2.1 * i),
+                                    kStarShift * std::cos(3.7 * i)}));
+  }
+  return stars;
+}
+
+// A star's area lies between the area of one unmoved star and the area of a
+// disk that holds every moved star.
+constexpr double kStarArea =
+    12 * kStarOuter * kStarInner * 0.25881904510252074;  // sin(15 degrees)
+const double kStarDiskArea = kPi * (kStarOuter + kStarShift * std::sqrt(2)) *
+                             (kStarOuter + kStarShift * std::sqrt(2));
+
+CrossSection FoldBoolean(const std::vector<CrossSection>& sections, OpType op) {
+  CrossSection result = sections[0];
+  for (size_t i = 1; i < sections.size(); ++i)
+    result = result.Boolean(sections[i], op);
+  return result;
+}
+
+SimplePolygon Rectangle(double x, double y, double width, double height) {
+  return {{x, y}, {x + width, y}, {x + width, y + height}, {x, y + height}};
+}
+
+}  // namespace
+
+TEST(CrossSectionComplex, BatchBooleanStackedMatchesFold) {
+  // A batch gives the same result as a fold of binary Booleans, up to
+  // rounding.
+  const std::vector<CrossSection> stars = StackedStars(48);
+  std::vector<CrossSection> withPlate = {
+      CrossSection(Rectangle(-15, -15, 30, 30))};
+  withPlate.insert(withPlate.end(), stars.begin(), stars.end());
+  for (const OpType op : {OpType::Add, OpType::Subtract}) {
+    const auto& operands = op == OpType::Add ? stars : withPlate;
+    const CrossSection batch = CrossSection::BatchBoolean(operands, op);
+    const CrossSection fold = FoldBoolean(operands, op);
+    EXPECT_EQ(batch.NumContour(), op == OpType::Add ? 1 : 2);
+    EXPECT_EQ(batch.NumContour(), fold.NumContour());
+    EXPECT_NEAR(batch.Area(), fold.Area(), 1e-9 * fold.Area());
+  }
+}
+
+TEST(CrossSectionComplex, BatchBooleanStackedSkipsEmptyOperands) {
+  const std::vector<CrossSection> stars = StackedStars(48);
+  std::vector<CrossSection> withEmpty;
+  for (size_t i = 0; i < stars.size(); ++i) {
+    if (i % 5 == 1) withEmpty.push_back(CrossSection());
+    withEmpty.push_back(stars[i]);
+  }
+  EXPECT_EQ(CrossSection::BatchBoolean(withEmpty, OpType::Add).ToPolygons(),
+            CrossSection::BatchBoolean(stars, OpType::Add).ToPolygons());
+}
+
+TEST(CrossSectionComplex, BatchBooleanStackedRemovesFeaturesThinnerThanEps) {
+  // A 1x1 square at (1e4, 1e4) raises the batch's epsilon to about 2.3e-8.
+  // Each case puts a feature near that size at the start of the list and the
+  // far square at the end, and checks that the batch applies the far square's
+  // epsilon to the feature.
+  const std::vector<CrossSection> stars = StackedStars(48);
+  const CrossSection far(Rectangle(1e4, 1e4, 1, 1));
+  const auto spiky = [](double width) {
+    return CrossSection(SimplePolygon{{20, 0},
+                                      {22, 0},
+                                      {22, 1},
+                                      {27, 1 + width / 2},
+                                      {22, 1 + width},
+                                      {22, 2},
+                                      {20, 2}});
+  };
+  const auto square = [](double x) {
+    return CrossSection(Rectangle(x, 0, 1, 1));
+  };
+  struct Case {
+    const char* name;
+    std::vector<CrossSection> first;
+    std::vector<CrossSection> beforeFar;
+    size_t contours;
+  };
+  const std::vector<Case> cases = {
+      // The spike collapses, leaving the square: stars, square, far square.
+      {"spike 1e-8 wide", {spiky(1e-8)}, {}, 3},
+      // The thin contour disappears: stars, far square.
+      {"contour 5e-9 thick", {CrossSection(Rectangle(20, 0, 3, 5e-9))}, {}, 2},
+      // The squares merge across the gap: stars, merged squares, far square.
+      {"gap 5e-9 wide", {square(20), square(21 + 5e-9)}, {}, 3},
+      {"gap 5e-9 wide, squares apart", {square(20)}, {square(21 + 5e-9)}, 3},
+      // A gap wider than epsilon stays: stars, two squares, far square.
+      {"gap 5e-8 wide", {square(20), square(21 + 5e-8)}, {}, 4},
+  };
+  const CrossSection plate(Rectangle(-10, -10, 40, 25));
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    std::vector<CrossSection> operands = c.first;
+    operands.insert(operands.end(), stars.begin(), stars.end());
+    operands.insert(operands.end(), c.beforeFar.begin(), c.beforeFar.end());
+    operands.push_back(far);
+    std::vector<CrossSection> withPlate = {plate};
+    withPlate.insert(withPlate.end(), operands.begin(), operands.end());
+    // The plate turns each clip into a hole; the far square misses the plate.
+    for (const auto& [op, sections, contours] :
+         {std::tuple{OpType::Add, operands, c.contours},
+          std::tuple{OpType::Subtract, withPlate, c.contours}}) {
+      const CrossSection result = CrossSection::BatchBoolean(sections, op);
+      EXPECT_EQ(result.NumContour(), contours);
+      // No vertex remains on the spike, which reaches x = 27.
+      for (const SimplePolygon& path : result.ToPolygons())
+        for (const vec2& v : path)
+          EXPECT_FALSE(v.x > 22 + 1e-6 && v.x < 29) << v.x << ", " << v.y;
+    }
+  }
+}
+
+TEST(CrossSectionComplex, BatchUnionStackedStars) {
+  // Timed: one union of 256 stacked stars, with tens of thousands of crossings
+  // inside the union and few on its boundary.
+  const std::vector<CrossSection> stars = StackedStars(256);
+  const CrossSection result = CrossSection::BatchBoolean(stars, OpType::Add);
+  EXPECT_EQ(result.NumContour(), 1);
+  EXPECT_GT(result.Area(), kStarArea);
+  EXPECT_LT(result.Area(), kStarDiskArea);
+}
+
+TEST(CrossSectionComplex, BatchSubtractStackedStars) {
+  // Timed: 256 stacked stars subtracted from a plate in one call.
+  const std::vector<CrossSection> stars = StackedStars(256);
+  std::vector<CrossSection> operands = {
+      CrossSection(Rectangle(-15, -15, 30, 30))};
+  operands.insert(operands.end(), stars.begin(), stars.end());
+  const CrossSection result =
+      CrossSection::BatchBoolean(operands, OpType::Subtract);
+  EXPECT_EQ(result.NumContour(), 2);
+  EXPECT_LT(result.Area(), 900 - kStarArea);
+  EXPECT_GT(result.Area(), 900 - kStarDiskArea);
+}
+
+TEST(CrossSectionComplex, BatchUnionFanOfBars) {
+  // Timed: 256 bars, 20 by 1, turned about their common center. Every pair
+  // crosses, and the union is close to a disk.
+  constexpr int n = 256;
+  const CrossSection bar(Rectangle(-10, -0.5, 20, 1));
+  std::vector<CrossSection> bars;
+  for (int i = 0; i < n; ++i) bars.push_back(bar.Rotate(180.0 * i / n));
+  for (int i = 0; i < 4; ++i) {
+    const CrossSection result = CrossSection::BatchBoolean(bars, OpType::Add);
+    ASSERT_EQ(result.NumContour(), 1);
+    // The bar ends reach radius 10 to sqrt(10^2 + 0.5^2), and adjacent bars
+    // overlap well past radius 10.
+    EXPECT_GT(result.Area(), kPi * 9.9 * 9.9);
+    EXPECT_LT(result.Area(), kPi * (100 + 0.25));
+  }
+}
+
+TEST(CrossSectionComplex, BatchUnionToolPath) {
+  // Timed: 1024 circles of radius 1 every 0.25 along a line, as when a tool's
+  // outline is swept along a cut. Each circle overlaps only its 15 nearest
+  // neighbors.
+  constexpr int n = 1024;
+  constexpr int segments = 48;
+  const CrossSection circle = CrossSection::Circle(1, {segments});
+  std::vector<CrossSection> circles;
+  for (int i = 0; i < n; ++i)
+    circles.push_back(circle.Translate({0.25 * i, 0}));
+  const double length = 0.25 * (n - 1);
+  const double circleArea = segments * std::sin(2 * kPi / segments) / 2;
+  for (int i = 0; i < 4; ++i) {
+    const CrossSection result =
+        CrossSection::BatchBoolean(circles, OpType::Add);
+    ASSERT_EQ(result.NumContour(), 1);
+    // Between two circles, the outline dips no lower than the vertex next to
+    // each circle's top or bottom vertex.
+    EXPECT_GT(result.Area(),
+              circleArea + 2 * length * std::cos(2 * kPi / segments));
+    EXPECT_LT(result.Area(), kPi + 2 * length);
+  }
+}
+
+TEST(CrossSectionComplex, BatchUnionSeparatedCircles) {
+  // Timed: 1024 circles that don't touch, so the union has nothing to merge.
+  constexpr int side = 32;
+  constexpr int segments = 48;
+  constexpr double radius = 0.4;
+  const CrossSection circle = CrossSection::Circle(radius, {segments});
+  std::vector<CrossSection> circles;
+  for (int y = 0; y < side; ++y)
+    for (int x = 0; x < side; ++x)
+      circles.push_back(circle.Translate({1.0 * x, 1.0 * y}));
+  const double circleArea =
+      segments * radius * radius * std::sin(2 * kPi / segments) / 2;
+  for (int i = 0; i < 4; ++i) {
+    const CrossSection result =
+        CrossSection::BatchBoolean(circles, OpType::Add);
+    ASSERT_EQ(result.NumContour(), side * side);
+    EXPECT_NEAR(result.Area(), side * side * circleArea, 1e-9);
+  }
+}
